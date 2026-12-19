@@ -1,0 +1,10 @@
+title = "kiln gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Scoped placeholder allowlist for documented templates only"
+paths = [
+  '''^\.env\.example$''',
+]

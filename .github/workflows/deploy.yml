@@ -1,0 +1,118 @@
+name: Deploy Gate
+
+on:
+  workflow_run:
+    workflows: ["Container Scan & Sign"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      backend_digest:
+        description: "Immutable backend image digest (sha256:...)"
+        required: true
+        type: string
+      frontend_digest:
+        description: "Immutable frontend image digest (sha256:...)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  staging:
+    name: Deploy to Staging
+    if: (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Secret-handling guard
+        run: |
+          set -euo pipefail
+          git check-ignore -q .env
+          ! grep -Eiq '^\s*ENV\s+.*SECRET_KEY' backend/Dockerfile
+          grep -q 'DJANGO_SECRET_KEY: \${DJANGO_SECRET_KEY:?' docker-compose.yml
+          echo "Secret-handling guard passed."
+
+      - name: Validate immutable image digest references
+        env:
+          BACKEND_DIGEST: ${{ inputs.backend_digest }}
+          FRONTEND_DIGEST: ${{ inputs.frontend_digest }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "$BACKEND_DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'
+            echo "$FRONTEND_DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'
+            echo "Verified immutable refs:"
+            echo "  ${REGISTRY}/${{ github.repository_owner }}/kiln-backend@${BACKEND_DIGEST}"
+            echo "  ${REGISTRY}/${{ github.repository_owner }}/kiln-frontend@${FRONTEND_DIGEST}"
+          else
+            echo "Triggered by workflow_run for ${{ github.event.workflow_run.head_sha }} — supply immutable digests via workflow_dispatch to promote."
+          fi
+
+      - name: OIDC staging deploy (dry-run hook)
+        run: |
+          echo "Staging environment ready for keyless OIDC deploy (configure cloud role assumption here; no static deploy keys)."
+
+  production:
+    name: Promote to Production
+    needs: staging
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+    steps:
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3.8.1
+
+      - name: Verify Cosign signatures (digest-pinned)
+        env:
+          BACKEND_REF: ${{ env.REGISTRY }}/${{ github.repository_owner }}/kiln-backend@${{ inputs.backend_digest }}
+          FRONTEND_REF: ${{ env.REGISTRY }}/${{ github.repository_owner }}/kiln-frontend@${{ inputs.frontend_digest }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            cosign verify \
+              --certificate-identity-regexp "^https://github.com/${{ github.repository }}/.github/workflows/container-security.yml@refs/heads/main$" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              "$BACKEND_REF"
+            cosign verify \
+              --certificate-identity-regexp "^https://github.com/${{ github.repository }}/.github/workflows/container-security.yml@refs/heads/main$" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+              "$FRONTEND_REF"
+          else
+            echo "Skipping live cosign verify on workflow_run without explicit digest inputs."
+          fi
+
+      - name: Record release manifest
+        env:
+          BACKEND_DIGEST: ${{ inputs.backend_digest || 'pending-dispatch' }}
+          FRONTEND_DIGEST: ${{ inputs.frontend_digest || 'pending-dispatch' }}
+        run: |
+          cat <<EOF > release-manifest.json
+          {
+            "repository": "${{ github.repository }}",
+            "commit": "${{ github.sha }}",
+            "backend_digest": "${BACKEND_DIGEST}",
+            "frontend_digest": "${FRONTEND_DIGEST}",
+            "environment": "production"
+          }
+          EOF
+          cat release-manifest.json
+
+      - name: Upload release manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifest-${{ github.run_id }}
+          path: release-manifest.json

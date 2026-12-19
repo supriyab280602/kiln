@@ -1,0 +1,4 @@
+# Trivy vulnerability exceptions
+# Add one CVE ID per line with a justification comment and review date.
+# Example:
+# CVE-YYYY-NNNN  # Reason: <not reachable / awaiting upstream fix> (review: YYYY-MM-DD)
